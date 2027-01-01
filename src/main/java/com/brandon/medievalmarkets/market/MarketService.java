@@ -501,6 +501,13 @@ public final class MarketService {
         return logicalTrades.fund(sponsor, citizen, currency, amount);
     }
 
+    /** Treasury-funded salary; pending until the civic payroll record is saved. */
+    public String payLogicalSalary(UUID txn, UUID treasury, UUID citizen, String currency, long amount) {
+        return logicalTrades.salary(txn, treasury, citizen, currency, amount);
+    }
+
+    public boolean acknowledgeLogicalSalary(UUID txn) { return logicalTrades.acknowledgeSalary(txn); }
+
     public String logicalCitizenBalance(UUID citizen, String currency) {
         return logicalTrades.balance(citizen, currency);
     }

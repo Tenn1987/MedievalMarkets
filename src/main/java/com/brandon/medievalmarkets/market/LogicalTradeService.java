@@ -92,14 +92,18 @@ final class LogicalTradeService {
 
     String meal(UUID txn, UUID citizen, UUID town, String currency, String commodityId, long cost) {
         if (commodityId == null || commodityId.isBlank()) return "UNAVAILABLE";
-        return settle(txn, citizen, town, currency, cost, commodityId);
+        return settle(txn, citizen, town, currency, cost, commodityId, "meal");
     }
 
     String fund(UUID sponsor, UUID citizen, String currency, long amount) {
-        return settle(UUID.randomUUID(), sponsor, citizen, currency, amount, null);
+        return settle(UUID.randomUUID(), sponsor, citizen, currency, amount, null, "fund");
     }
 
-    private String settle(UUID txn, UUID from, UUID to, String currency, long amount, String commodityId) {
+    String salary(UUID txn, UUID treasury, UUID citizen, String currency, long amount) {
+        return settle(txn, treasury, citizen, currency, amount, null, "salary");
+    }
+
+    private String settle(UUID txn, UUID from, UUID to, String currency, long amount, String commodityId, String operation) {
         boolean meal = commodityId != null;
         if (!isReady() || txn == null || from == null || to == null || from.equals(to)
                 || !validCode(currency) || amount <= 0 || amount > MAX_EXACT) return "UNAVAILABLE";
@@ -115,7 +119,7 @@ final class LogicalTradeService {
                 if (beforeTo > MAX_EXACT - amount) return "UNAVAILABLE";
                 Properties journal = new Properties();
                 journal.setProperty("transaction", txn.toString());
-                journal.setProperty("operation", meal ? "meal" : "fund");
+                journal.setProperty("operation", operation);
                 journal.setProperty("from", from.toString());
                 journal.setProperty("to", to.toString());
                 journal.setProperty("currency", currency);
@@ -146,11 +150,11 @@ final class LogicalTradeService {
                 }
                 journal.setProperty("phase", "COMMITTED");
                 replaceJournal(journal);
-                plugin.getLogger().info("Logical " + (meal ? "meal" : "fund") + " " + txn + " "
+                plugin.getLogger().info("Logical " + operation + " " + txn + " "
                         + from + " -> " + to + " " + amount + " " + currency
                         + (meal ? " food=" + commodityId : ""));
-                if (!meal) Files.delete(pending);
-                return (meal ? "FED:" : "FUNDED:") + amount;
+                if ("fund".equals(operation)) Files.delete(pending);
+                return (meal ? "FED:" : "salary".equals(operation) ? "PAID:" : "FUNDED:") + amount;
             } catch (Exception ex) {
                 boolean locked = prepared || Files.exists(pending);
                 plugin.getLogger().warning("Logical transaction " + txn + (locked
@@ -160,18 +164,22 @@ final class LogicalTradeService {
         }
     }
 
-    boolean acknowledge(UUID txn) {
+    boolean acknowledge(UUID txn) { return acknowledge(txn, "meal"); }
+
+    boolean acknowledgeSalary(UUID txn) { return acknowledge(txn, "salary"); }
+
+    private boolean acknowledge(UUID txn, String operation) {
         if (!Bukkit.isPrimaryThread() || txn == null) return false;
         try {
             Properties journal = new Properties();
             try (InputStream in = Files.newInputStream(pending)) { journal.load(in); }
             if (!txn.toString().equals(journal.getProperty("transaction"))
-                    || !"meal".equals(journal.getProperty("operation"))
+                    || !operation.equals(journal.getProperty("operation"))
                     || !"COMMITTED".equals(journal.getProperty("phase"))) return false;
             Files.delete(pending);
             return true;
         } catch (Exception ex) {
-            plugin.getLogger().severe("Logical meal acknowledgement failed; transactions paused: " + ex.getMessage());
+            plugin.getLogger().severe("Logical transaction acknowledgement failed; transactions paused: " + ex.getMessage());
             return false;
         }
     }
