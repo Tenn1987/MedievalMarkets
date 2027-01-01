@@ -33,7 +33,15 @@ final class LogicalTradeService {
         this.pending = plugin.getDataFolder().toPath().resolve("logical-trade.pending");
     }
 
-    boolean isLocked() { return Files.exists(pending); }
+    boolean isLocked() {
+        if(Files.exists(pending))return true;
+        for(String[] entry:new String[][]{{"BurgsAndBanners","farm-harvest.pending"},{"BurgsAndBanners","citizen-work.pending"},
+                {"BankersAndBonds","logical-fx.pending"}}){
+            Plugin other=Bukkit.getPluginManager().getPlugin(entry[0]);
+            if(other!=null&&Files.exists(other.getDataFolder().toPath().resolve(entry[1])))return true;
+        }
+        return false;
+    }
 
     boolean isReady() {
         return Bukkit.isPrimaryThread() && plugin.getConfig().getBoolean("logical-trades.enabled", false)
@@ -103,22 +111,62 @@ final class LogicalTradeService {
         return settle(txn, treasury, citizen, currency, amount, null, "salary");
     }
 
-    record ProduceSale(String burgId,int quantity,long gross,long tax,long beforeWheat,long beforeSeeds,UUID lastSale) {}
+    /** The legacy lastSaleId is the most recent goods-trade marker (buy or sell). */
+    record ProduceSale(String burgId,int quantity,long gross,long tax,long beforeWheat,long beforeSeeds,UUID lastSale,
+                       String commodity,boolean purchase) {
+        ProduceSale(String burgId,int quantity,long gross,long tax,long beforeWheat,long beforeSeeds,UUID lastSale){
+            this(burgId,quantity,gross,tax,beforeWheat,beforeSeeds,lastSale,"wheat",false);
+        }
+    }
 
+    static String stockKey(String commodity){
+        if(commodity==null)return null;
+        return switch(commodity){
+            case "wheat" -> "wheat"; case "beetroot" -> "beetroot";
+            case "carrot" -> "carrots"; case "potato" -> "potatoes";
+            case "bread" -> "bread"; case "oak_log" -> "oakLogs";
+            default -> null;
+        };
+    }
+    private static String seedKey(String commodity){
+        return "wheat".equals(commodity)?"seeds":"beetroot".equals(commodity)?"beetrootSeeds":null;
+    }
+    private static String sellerRole(String commodity){
+        return "bread".equals(commodity)?"BAKER":"oak_log".equals(commodity)?"WOODSMAN":"FARMER";
+    }
     String sellWheat(UUID txn,UUID town,UUID citizen,String currency,ProduceSale sale) {
-        if(sale==null||sale.quantity()<=0||sale.quantity()>64||sale.beforeWheat()<sale.quantity()
-                ||sale.beforeSeeds()<0||sale.gross()<=sale.tax()||sale.tax()<0
-                ||txn==null||txn.equals(sale.lastSale())) return "UNAVAILABLE";
-        String result=settle(txn,town,citizen,currency,sale.gross()-sale.tax(),"wheat","sale",sale);
-        return result.startsWith("SOLD:")?"SOLD:"+sale.quantity()+":"+sale.gross()+":"+sale.tax()+":"+(sale.gross()-sale.tax()):result;
+        if(sale==null||sale.purchase()||!"wheat".equals(sale.commodity()))return "UNAVAILABLE";
+        return tradeProduce(txn,town,citizen,currency,sale);
+    }
+
+    String tradeProduce(UUID txn,UUID town,UUID citizen,String currency,ProduceSale sale){
+        if(sale==null||stockKey(sale.commodity())==null||sale.quantity()<=0||sale.quantity()>64
+                ||sale.beforeWheat()<0||sale.beforeSeeds()<0||sale.tax()<0||sale.gross()<=0
+                ||txn==null||txn.equals(sale.lastSale()))return "UNAVAILABLE";
+        long amount;
+        try{
+            if(sale.purchase()){
+                if(!"wheat".equals(sale.commodity()))return "UNAVAILABLE";
+                Math.addExact(sale.beforeWheat(),sale.quantity());
+                amount=Math.addExact(sale.gross(),sale.tax());
+            }else{
+                if(sale.beforeWheat()<sale.quantity()||sale.gross()<=sale.tax())return "UNAVAILABLE";
+                amount=sale.gross()-sale.tax();
+            }
+        }catch(ArithmeticException ex){return "UNAVAILABLE";}
+        String op=sale.purchase()?"purchase":"sale";
+        String result=settle(txn,sale.purchase()?citizen:town,sale.purchase()?town:citizen,currency,amount,sale.commodity(),op,sale);
+        String prefix=sale.purchase()?"BOUGHT:":"SOLD:";
+        return result.startsWith(prefix)?prefix+sale.quantity()+":"+sale.gross()+":"+sale.tax()+":"+amount:result;
     }
 
     private void verifyProduce(UUID town,UUID citizen,String currency,ProduceSale sale,UUID transaction,boolean after) throws Exception {
         Plugin bab=Bukkit.getPluginManager().getPlugin("BurgsAndBanners");
         if(bab==null||!bab.isEnabled()||sale.burgId()==null||!sale.burgId().matches("[A-Za-z0-9_-]{1,80}"))
             throw new IOException("Civic registry unavailable");
-        if(Files.exists(bab.getDataFolder().toPath().resolve("farm-harvest.pending")))
-            throw new IOException("Harvest recovery pending");
+        if(Files.exists(bab.getDataFolder().toPath().resolve("farm-harvest.pending"))
+                ||Files.exists(bab.getDataFolder().toPath().resolve("citizen-work.pending")))
+            throw new IOException("Civic recovery pending");
         Plugin bank=Bukkit.getPluginManager().getPlugin("BankersAndBonds");
         if(bank!=null&&Files.exists(bank.getDataFolder().toPath().resolve("logical-fx.pending")))
             throw new IOException("Bank recovery pending");
@@ -128,10 +176,16 @@ final class LogicalTradeService {
         String person=base+"citizens."+citizen+".";
         String stock=base+"farmStocks."+citizen+".";
         UUID marker=after?transaction:sale.lastSale();
+        String key=stockKey(sale.commodity()),seed=seedKey(sale.commodity());
+        if(key==null)throw new IOException("Unknown trade commodity");
+        long expected=after?Math.addExact(sale.beforeWheat(),sale.purchase()?sale.quantity():-sale.quantity()):sale.beforeWheat();
+        // Missing stock is valid only for a first purchase with zero starting stock.
+        Object raw=yaml.get(stock+key), rawSeed=seed==null?null:yaml.get(stock+seed);
+        long disk=raw==null&&sale.purchase()&&!after?0:integer(raw);
+        long diskSeed=seed==null?0:rawSeed==null&&sale.purchase()&&!after?0:integer(rawSeed);
         if(!town.toString().equals(yaml.get(base+"treasuryUuid"))||!currency.equals(yaml.get(base+"currency"))
-                ||(!after&&(!"FARMER".equals(yaml.get(person+"role"))||integer(yaml.get(person+"lifePoints"))<=0))
-                ||integer(yaml.get(stock+"wheat"))!=sale.beforeWheat()-(after?sale.quantity():0)
-                ||integer(yaml.get(stock+"seeds"))!=sale.beforeSeeds()
+                ||!(sale.purchase()?"BAKER":sellerRole(sale.commodity())).equals(yaml.get(person+"role"))
+                ||integer(yaml.get(person+"lifePoints"))<=0||disk!=expected||diskSeed!=sale.beforeSeeds()
                 ||!java.util.Objects.equals(marker==null?null:marker.toString(),yaml.get(stock+"lastSaleId")))
             throw new IOException("Persisted produce or civic identity mismatch");
     }
@@ -147,18 +201,21 @@ final class LogicalTradeService {
 
     private String settle(UUID txn, UUID from, UUID to, String currency, long amount, String commodityId, String operation,ProduceSale sale) {
         boolean meal = sale==null && commodityId != null;
+        boolean purchase=sale!=null&&sale.purchase();
         if (!isReady() || txn == null || from == null || to == null || from.equals(to)
                 || !validCode(currency) || amount <= 0 || amount > MAX_EXACT) return "UNAVAILABLE";
-        if (Files.exists(pending)) return "LOCKED";
+        if (isLocked()) return "LOCKED";
         synchronized (ledger) {
             boolean prepared = false;
             try {
                 long beforeFrom = verifiedBalance(from, currency);
                 long beforeTo = verifiedBalance(to, currency);
-                int stock = meal ? ledger.stock(to, commodityId) : sale!=null?ledger.stock(from,commodityId):0;
+                UUID marketTown=(meal||purchase)?to:from;
+                int stock=(meal||sale!=null)?ledger.stock(marketTown,commodityId):0;
                 if(sale!=null){
-                    verifyProduce(from,to,currency,sale,txn,false);
-                    if(!ledger.canAddStock(from,commodityId,sale.quantity()))return "MARKET_FULL";
+                    verifyProduce(marketTown,purchase?from:to,currency,sale,txn,false);
+                    if(purchase&&stock<sale.quantity())return "OUT_OF_STOCK";
+                    if(!purchase&&!ledger.canAddStock(marketTown,commodityId,sale.quantity()))return "MARKET_FULL";
                 }
                 if (meal && stock < 1) return "OUT_OF_STOCK";
                 if (beforeFrom < amount) return "INSUFFICIENT_FUNDS";
@@ -181,10 +238,11 @@ final class LogicalTradeService {
                     journal.setProperty("beforeWheat",Long.toString(sale.beforeWheat()));
                     journal.setProperty("beforeSeeds",Long.toString(sale.beforeSeeds()));
                     journal.setProperty("lastSale",sale.lastSale()==null?"":sale.lastSale().toString());
-                    journal.setProperty("beforeSupply",Integer.toString(ledger.supply(from,commodityId)));
+                    journal.setProperty("beforeSupply",Integer.toString(ledger.supply(marketTown,commodityId)));
+                    journal.setProperty("beforeQuantity",Long.toString(sale.beforeWheat()));
                 }
                 journal.setProperty("beforeStock", Integer.toString(stock));
-                journal.setProperty("beforeDemand", Integer.toString(meal ? ledger.demand(to, commodityId) : 0));
+                journal.setProperty("beforeDemand", Integer.toString(meal||purchase ? ledger.demand(marketTown, commodityId) : 0));
                 journal.setProperty("phase", "PENDING");
                 Files.createDirectories(pending.getParent());
                 writeNew(pending, journal);
@@ -204,7 +262,11 @@ final class LogicalTradeService {
                     ledger.recordDemand(to, commodityId, 1);
                     ledger.saveChecked(ledgerFile);
                 }
-                if(sale!=null){
+                if(purchase){
+                    if(ledger.removeStock(marketTown,commodityId,sale.quantity())!=sale.quantity())throw new IOException("Input stock changed");
+                    ledger.recordDemand(marketTown,commodityId,sale.quantity());
+                    ledger.saveChecked(ledgerFile);
+                }else if(sale!=null){
                     ledger.addStock(from,commodityId,sale.quantity());
                     if(ledger.stock(from,commodityId)!=stock+sale.quantity())throw new IOException("Market stock mismatch");
                     ledger.recordSupply(from,commodityId,sale.quantity());
@@ -216,7 +278,7 @@ final class LogicalTradeService {
                         + from + " -> " + to + " " + amount + " " + currency
                         + (meal ? " food=" + commodityId : ""));
                 if ("fund".equals(operation)) Files.delete(pending);
-                return (sale!=null?"SOLD:":meal ? "FED:" : "salary".equals(operation) ? "PAID:" : "FUNDED:") + amount;
+                return (purchase?"BOUGHT:":sale!=null?"SOLD:":meal ? "FED:" : "salary".equals(operation) ? "PAID:" : "FUNDED:") + amount;
             } catch (Exception ex) {
                 boolean locked = prepared || Files.exists(pending);
                 plugin.getLogger().warning("Logical transaction " + txn + (locked
@@ -229,6 +291,7 @@ final class LogicalTradeService {
     boolean acknowledge(UUID txn) { return acknowledge(txn, "meal"); }
 
     boolean acknowledgeSale(UUID txn){return acknowledge(txn,"sale");}
+    boolean acknowledgePurchase(UUID txn){return acknowledge(txn,"purchase");}
 
     boolean acknowledgeSalary(UUID txn) { return acknowledge(txn, "salary"); }
 
@@ -240,13 +303,14 @@ final class LogicalTradeService {
             if (!txn.toString().equals(journal.getProperty("transaction"))
                     || !operation.equals(journal.getProperty("operation"))
                     || !"COMMITTED".equals(journal.getProperty("phase"))) return false;
-            if("sale".equals(operation)){
+            if("sale".equals(operation)||"purchase".equals(operation)){
+                boolean purchase="purchase".equals(operation);
                 String prior=journal.getProperty("lastSale");
                 ProduceSale sale=new ProduceSale(journal.getProperty("burgId"),Integer.parseInt(journal.getProperty("quantity")),
                         Long.parseLong(journal.getProperty("gross")),Long.parseLong(journal.getProperty("tax")),
                         Long.parseLong(journal.getProperty("beforeWheat")),Long.parseLong(journal.getProperty("beforeSeeds")),
-                        prior.isEmpty()?null:UUID.fromString(prior));
-                verifyProduce(UUID.fromString(journal.getProperty("from")),UUID.fromString(journal.getProperty("to")),
+                        prior.isEmpty()?null:UUID.fromString(prior),journal.getProperty("commodity","wheat"),purchase);
+                verifyProduce(UUID.fromString(journal.getProperty(purchase?"to":"from")),UUID.fromString(journal.getProperty(purchase?"from":"to")),
                         journal.getProperty("currency"),sale,txn,true);
             }
             Files.delete(pending);

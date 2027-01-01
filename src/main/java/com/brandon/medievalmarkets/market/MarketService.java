@@ -446,6 +446,7 @@ public final class MarketService {
         for (Commodity c : commodities.values()) {
             // Cake is food even though it is placed before eating. One item = one logical meal.
             if (!c.material().isEdible() && c.material() != Material.CAKE) continue;
+            if(c.material()==Material.POISONOUS_POTATO)continue;
             if (ledger.stock(treasury, c.id()) <= 0) continue;
             hasFood = true;
             Quote q = quoteWithFactor(treasury, c.id(), factor, spread);
@@ -506,34 +507,56 @@ public final class MarketService {
         return logicalTrades.salary(txn, treasury, citizen, currency, amount);
     }
 
-    private long[] wheatSaleQuote(UUID town,String currency,int quantity,double taxRate){
+    private long[] produceQuote(UUID town,String currency,String commodity,int quantity,double taxRate,boolean purchase){
         if(!logicalTrades.isReady()||logicalTrades.isLocked()||town==null||quantity<=0||quantity>64
-                ||currency==null||!commodities.containsKey("wheat"))return null;
-        Quote q=quote(town,"wheat",currency);
-        if(!Double.isFinite(q.sellUnit())||q.sellUnit()<=0)return null;
-        long gross=safeFloorToLong(q.sellUnit()*quantity);
-        if(gross<=0 && ledger.stock(town,"wheat")<1)gross=1;
+                ||currency==null||LogicalTradeService.stockKey(commodity)==null||!commodities.containsKey(commodity)
+                ||(purchase&&(!"wheat".equals(commodity)||ledger.stock(town,commodity)<quantity)))return null;
+        Material expected=switch(commodity){
+            case "wheat" -> Material.WHEAT; case "beetroot" -> Material.BEETROOT;
+            case "carrot" -> Material.CARROT; case "potato" -> Material.POTATO;
+            case "bread" -> Material.BREAD; case "oak_log" -> Material.OAK_LOG;
+            default -> null;
+        };
+        if(expected==null||commodities.get(commodity).material()!=expected)return null;
+        Quote q=quote(town,commodity,currency);
+        double unit=purchase?q.buyUnit():q.sellUnit();
+        if(!Double.isFinite(unit)||unit<=0)return null;
+        long gross=purchase?safeCeilToLong(unit*quantity):safeFloorToLong(unit*quantity);
+        if(!purchase&&gross<=0&&ledger.stock(town,commodity)<1)gross=1;
         long tax=salesTax(gross,clampTax(taxRate));
-        if(gross<=tax||gross>9_007_199_254_740_991L)return null;
-        return new long[]{gross,tax,gross-tax};
+        try{
+            long net=purchase?Math.addExact(gross,tax):Math.subtractExact(gross,tax);
+            if(gross<=0||net<=0||net>9_007_199_254_740_991L||gross>9_007_199_254_740_991L)return null;
+            return new long[]{gross,tax,net};
+        }catch(ArithmeticException ex){return null;}
     }
 
-    public String quoteLogicalWheatSale(UUID town,String currency,int quantity,double taxRate){
+    public String quoteLogicalProduce(UUID town,String currency,String commodity,int quantity,double taxRate,boolean purchase){
         if(logicalTrades.isLocked())return "LOCKED";
-        long[] q=wheatSaleQuote(town,currency,quantity,taxRate);
+        long[] q=produceQuote(town,currency,commodity,quantity,taxRate,purchase);
         return q==null?"NO_PAYABLE_QUOTE":"QUOTE:"+quantity+":"+q[0]+":"+q[1]+":"+q[2];
     }
 
-    public String sellLogicalWheat(UUID txn,String burgId,UUID town,UUID citizen,String currency,int quantity,
-                                  double taxRate,long beforeWheat,long beforeSeeds,UUID priorSale){
+    public String tradeLogicalProduce(UUID txn,String burgId,UUID town,UUID citizen,String currency,String commodity,
+                                  int quantity,double taxRate,long beforeQty,long beforeSeeds,UUID priorSale,boolean purchase){
         if(logicalTrades.isLocked())return "LOCKED";
-        long[] q=wheatSaleQuote(town,currency,quantity,taxRate);
+        long[] q=produceQuote(town,currency,commodity,quantity,taxRate,purchase);
         if(q==null)return "NO_PAYABLE_QUOTE";
-        return logicalTrades.sellWheat(txn,town,citizen,currency,
-                new LogicalTradeService.ProduceSale(burgId,quantity,q[0],q[1],beforeWheat,beforeSeeds,priorSale));
+        return logicalTrades.tradeProduce(txn,town,citizen,currency,
+                new LogicalTradeService.ProduceSale(burgId,quantity,q[0],q[1],beforeQty,beforeSeeds,priorSale,commodity,purchase));
     }
 
+    public String quoteLogicalWheatSale(UUID town,String currency,int quantity,double taxRate){
+        return quoteLogicalProduce(town,currency,"wheat",quantity,taxRate,false);
+    }
+    public String sellLogicalWheat(UUID txn,String burgId,UUID town,UUID citizen,String currency,int quantity,
+                                  double taxRate,long beforeWheat,long beforeSeeds,UUID priorSale){
+        return tradeLogicalProduce(txn,burgId,town,citizen,currency,"wheat",quantity,taxRate,beforeWheat,beforeSeeds,priorSale,false);
+    }
     public boolean acknowledgeLogicalWheatSale(UUID txn){return logicalTrades.acknowledgeSale(txn);}
+    public boolean acknowledgeLogicalProduce(UUID txn,boolean purchase){
+        return purchase?logicalTrades.acknowledgePurchase(txn):logicalTrades.acknowledgeSale(txn);
+    }
 
     public boolean acknowledgeLogicalSalary(UUID txn) { return logicalTrades.acknowledgeSalary(txn); }
 
