@@ -391,13 +391,15 @@ public final class MarketService {
         Commodity c = commodities.get(commodityId);
         if (c == null || townId == null || prices == null) return new Quote(0, 0, 0, 0, 0);
 
-        double raw = prices.commodityValue(townId, commodityId);
+        double factor = currencyFactor(currencyCode);
+        if (!Double.isFinite(factor) || factor <= 0) return new Quote(0, 0, 0, 0, 0);
+        return quoteWithFactor(townId, commodityId, factor, defendedSpread(townId, currencyCode, factor));
+    }
 
-        // raw can be 0 early; we can keep it 0 for discovery.
-        // but for display math safety, clamp to tiny epsilon.
+    private Quote quoteWithFactor(UUID townId, String commodityId, double factor, double spread) {
+        double raw = prices.commodityValue(townId, commodityId) * factor;
+        if (!Double.isFinite(raw) || raw <= 0) return new Quote(0, 0, 0, 0, 0);
         double safeRaw = Math.max(0.0001, raw);
-
-        double spread = defendedSpread(townId, currencyCode);
         double buyUnit = safeRaw * (1.0 + spread);
         double sellUnit = safeRaw * (1.0 - spread);
 
@@ -423,6 +425,56 @@ public final class MarketService {
         try { total = Math.addExact(subtotal, salesTax(subtotal, clampTax(taxRate))); }
         catch (ArithmeticException ex) { return "UNAVAILABLE"; }
         return logicalTrades.meal(transactionId, citizen, treasury, currency, total);
+    }
+
+    private record MealOffer(MealChoice choice, String failure) {}
+
+    /** Select the least expensive edible stocked item, including the town's sales tax. */
+    private MealOffer selectMeal(UUID treasury, String currency, double taxRate) {
+        if (prices == null || treasury == null || !org.bukkit.Bukkit.isPrimaryThread()
+                || !logicalTrades.isReady()) return new MealOffer(null, "UNAVAILABLE");
+        if (logicalTrades.isLocked()) return new MealOffer(null, "LOCKED");
+        double factor = currencyFactor(currency);
+        if (!Double.isFinite(factor) || factor <= 0) return new MealOffer(null, "UNAVAILABLE");
+        double spread = defendedSpread(treasury, currency, factor);
+        MealChoice best = null;
+        boolean hasFood = false;
+        for (Commodity c : commodities.values()) {
+            // Cake is food even though it is placed before eating. One item = one logical meal.
+            if (!c.material().isEdible() && c.material() != Material.CAKE) continue;
+            if (ledger.stock(treasury, c.id()) <= 0) continue;
+            hasFood = true;
+            Quote q = quoteWithFactor(treasury, c.id(), factor, spread);
+            if (!Double.isFinite(q.buyUnit()) || q.buyUnit() <= 0) continue;
+            long subtotal = safeCeilToLong(q.buyUnit());
+            try {
+                long total = Math.addExact(subtotal, salesTax(subtotal, clampTax(taxRate)));
+                best = MealChoice.cheaper(best, c.id(), total);
+            } catch (ArithmeticException ignored) { /* unrepresentable quote */ }
+        }
+        return new MealOffer(best, best != null ? null : hasFood ? "UNAVAILABLE" : "OUT_OF_STOCK");
+    }
+
+    /** Read-only market quote for a later bank-funded meal. */
+    public String quoteLogicalMeal(UUID treasury, String currency, double taxRate) {
+        MealOffer offer = selectMeal(treasury, currency, taxRate);
+        if (offer.choice() == null) return offer.failure();
+        return "QUOTE:" + offer.choice().total() + ":" + offer.choice().commodityId();
+    }
+
+    /** New citizen API; returns exact charged amount and consumed commodity. */
+    public String buyLogicalMealV2(UUID transactionId, UUID citizen, UUID treasury, String currency, double taxRate) {
+        MealOffer offer = selectMeal(treasury, currency, taxRate);
+        if (offer.choice() == null) return offer.failure();
+        MealChoice choice = offer.choice();
+        String result = logicalTrades.meal(transactionId, citizen, treasury, currency,
+                choice.commodityId(), choice.total());
+        return result.startsWith("FED:") ? result + ":" + choice.commodityId() : result;
+    }
+
+    /** Verified available foreign balances; never converts or transfers money. */
+    public String logicalForeignFunds(UUID citizen, String currency) {
+        return logicalTrades.foreignFunds(citizen, currency);
     }
 
     /** Explicit sponsor-to-citizen transfer; no currency is minted. */
@@ -606,23 +658,35 @@ public final class MarketService {
         }
     }
 
-    private double treasuryStress01(UUID townId, String currencyCode) {
+    private double currencyFactor(String currencyCode) {
+        if (currencyCode == null) return Double.NaN;
+        String reference = plugin.getConfig().getString("economy.price-reference-currency", "SHEKEL")
+                .trim().toUpperCase(Locale.ROOT);
+        String target = currencyCode.trim().toUpperCase(Locale.ROOT);
+        if (reference.equals(target)) return 1.0;
+        try {
+            if (mpc == null || !mpc.isReady()) return Double.NaN;
+            return CurrencyPricing.factor(reference, target, mpc.allRates());
+        } catch (RuntimeException ex) { return Double.NaN; }
+    }
+
+    private double treasuryStress01(UUID townId, String currencyCode, double factor) {
         if (mpc == null) return 0.0;
 
         double target = Math.max(1.0, treasuryTarget());
         double bal = mpcBalanceSafe(townId, currencyCode);
         if (!Double.isFinite(bal)) return 0.0;
 
-        double t = bal / target;
+        double t = (bal / factor) / target;
         if (t < 0.0) t = 0.0;
         if (t > 1.0) t = 1.0;
 
         return 1.0 - t;
     }
 
-    private double defendedSpread(UUID townId, String currencyCode) {
+    private double defendedSpread(UUID townId, String currencyCode, double factor) {
         double base = 0.08;
-        double stress = treasuryStress01(townId, currencyCode);
+        double stress = treasuryStress01(townId, currencyCode, factor);
         return base + (0.35 * stress);
     }
 

@@ -32,6 +32,7 @@ market:
 
 economy:
   default-currency: "SHEKEL"
+  price-reference-currency: "SHEKEL"
   backing-item: "IRON_NUGGET"
 
 commodities:

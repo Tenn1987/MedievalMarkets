@@ -60,14 +60,16 @@ public final class MarketLedger {
     public synchronized void recordSupply(UUID townId, String commodityId, int qty) {
         if (townId == null || commodityId == null || qty <= 0) return;
         supply.computeIfAbsent(townId, k -> new HashMap<>())
-                .merge(norm(commodityId), qty, Integer::sum);
+                .compute(norm(commodityId), (id, previous) -> (int) Math.min(MAX_COUNT,
+                        (long) (previous == null ? BASELINE : previous) + qty));
         clampCountMap(townId, supply);
     }
 
     public synchronized void recordDemand(UUID townId, String commodityId, int qty) {
         if (townId == null || commodityId == null || qty <= 0) return;
         demand.computeIfAbsent(townId, k -> new HashMap<>())
-                .merge(norm(commodityId), qty, Integer::sum);
+                .compute(norm(commodityId), (id, previous) -> (int) Math.min(MAX_COUNT,
+                        (long) (previous == null ? BASELINE : previous) + qty));
         clampCountMap(townId, demand);
     }
 

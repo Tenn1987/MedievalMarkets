@@ -35,7 +35,7 @@ final class LogicalTradeService {
 
     boolean isLocked() { return Files.exists(pending); }
 
-    private boolean ready() {
+    boolean isReady() {
         return Bukkit.isPrimaryThread() && plugin.getConfig().getBoolean("logical-trades.enabled", false)
                 && mpc != null && mpc.isReady();
     }
@@ -66,21 +66,42 @@ final class LogicalTradeService {
     }
 
     String balance(UUID citizen, String currency) {
-        if (!ready()) return "UNAVAILABLE";
+        if (!isReady()) return "UNAVAILABLE";
         try { return Long.toString(verifiedBalance(citizen, currency)); }
         catch (Exception ex) { return "UNAVAILABLE"; }
     }
 
+    String foreignFunds(UUID citizen, String adopted) {
+        if (!isReady() || citizen == null || !validCode(adopted)) return "UNAVAILABLE";
+        if (isLocked()) return "LOCKED";
+        try {
+            var rates = mpc.allRates();
+            if (rates == null || !rates.containsKey(adopted)) return "UNAVAILABLE";
+            boolean foreign = false;
+            for (String code : rates.keySet()) {
+                if (!validCode(code)) return "UNAVAILABLE";
+                if (!code.equals(adopted) && verifiedBalance(citizen, code) > 0) foreign = true;
+            }
+            return foreign ? "FOREIGN_FUNDS" : "NO_FOREIGN_FUNDS";
+        } catch (Exception ex) { return "UNAVAILABLE"; }
+    }
+
     String meal(UUID txn, UUID citizen, UUID town, String currency, long cost) {
-        return settle(txn, citizen, town, currency, cost, true);
+        return meal(txn, citizen, town, currency, "bread", cost);
+    }
+
+    String meal(UUID txn, UUID citizen, UUID town, String currency, String commodityId, long cost) {
+        if (commodityId == null || commodityId.isBlank()) return "UNAVAILABLE";
+        return settle(txn, citizen, town, currency, cost, commodityId);
     }
 
     String fund(UUID sponsor, UUID citizen, String currency, long amount) {
-        return settle(UUID.randomUUID(), sponsor, citizen, currency, amount, false);
+        return settle(UUID.randomUUID(), sponsor, citizen, currency, amount, null);
     }
 
-    private String settle(UUID txn, UUID from, UUID to, String currency, long amount, boolean meal) {
-        if (!ready() || txn == null || from == null || to == null || from.equals(to)
+    private String settle(UUID txn, UUID from, UUID to, String currency, long amount, String commodityId) {
+        boolean meal = commodityId != null;
+        if (!isReady() || txn == null || from == null || to == null || from.equals(to)
                 || !validCode(currency) || amount <= 0 || amount > MAX_EXACT) return "UNAVAILABLE";
         if (Files.exists(pending)) return "LOCKED";
         synchronized (ledger) {
@@ -88,7 +109,7 @@ final class LogicalTradeService {
             try {
                 long beforeFrom = verifiedBalance(from, currency);
                 long beforeTo = verifiedBalance(to, currency);
-                int stock = meal ? ledger.stock(to, "bread") : 0;
+                int stock = meal ? ledger.stock(to, commodityId) : 0;
                 if (meal && stock < 1) return "OUT_OF_STOCK";
                 if (beforeFrom < amount) return "INSUFFICIENT_FUNDS";
                 if (beforeTo > MAX_EXACT - amount) return "UNAVAILABLE";
@@ -101,8 +122,9 @@ final class LogicalTradeService {
                 journal.setProperty("amount", Long.toString(amount));
                 journal.setProperty("beforeFrom", Long.toString(beforeFrom));
                 journal.setProperty("beforeTo", Long.toString(beforeTo));
-                journal.setProperty("beforeBread", Integer.toString(stock));
-                journal.setProperty("beforeDemand", Integer.toString(meal ? ledger.demand(to, "bread") : 0));
+                if (meal) journal.setProperty("commodity", commodityId);
+                journal.setProperty("beforeStock", Integer.toString(stock));
+                journal.setProperty("beforeDemand", Integer.toString(meal ? ledger.demand(to, commodityId) : 0));
                 journal.setProperty("phase", "PENDING");
                 Files.createDirectories(pending.getParent());
                 writeNew(pending, journal);
@@ -118,14 +140,15 @@ final class LogicalTradeService {
                     throw new IOException("Credit not verified");
 
                 if (meal) {
-                    if (ledger.removeStock(to, "bread", 1) != 1) throw new IOException("Stock changed");
-                    ledger.recordDemand(to, "bread", 1);
+                    if (ledger.removeStock(to, commodityId, 1) != 1) throw new IOException("Stock changed");
+                    ledger.recordDemand(to, commodityId, 1);
                     ledger.saveChecked(ledgerFile);
                 }
                 journal.setProperty("phase", "COMMITTED");
                 replaceJournal(journal);
                 plugin.getLogger().info("Logical " + (meal ? "meal" : "fund") + " " + txn + " "
-                        + from + " -> " + to + " " + amount + " " + currency);
+                        + from + " -> " + to + " " + amount + " " + currency
+                        + (meal ? " food=" + commodityId : ""));
                 if (!meal) Files.delete(pending);
                 return (meal ? "FED:" : "FUNDED:") + amount;
             } catch (Exception ex) {
