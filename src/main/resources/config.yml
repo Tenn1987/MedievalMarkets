@@ -1273,3 +1273,8 @@ commodities:
     material: TRIDENT
     base-value: 540.0
     elasticity: 0.75
+
+
+# Experimental MC-DEV only: logical citizen market purchases
+logical-trades:
+  enabled: false

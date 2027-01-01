@@ -33,6 +33,7 @@ public final class MarketService {
     private final File ledgerFile;
 
     private PriceEngine prices;
+    private final LogicalTradeService logicalTrades;
 
     private String wildernessDefaultCurrency = "SHEKEL";
 
@@ -75,6 +76,7 @@ public final class MarketService {
         this.mpc = mpc;
         this.bab = new BabBurgHook(plugin);
         this.ledgerFile = new File(plugin.getDataFolder(), "ledger.yml");
+        this.logicalTrades = new LogicalTradeService(plugin, mpc, ledger, ledgerFile);
     }
 
     // ✅ MUST be public because your main plugin is in a different package
@@ -271,7 +273,10 @@ public final class MarketService {
     }
 
     public void saveLedger() {
-        ledger.saveToFile(plugin, ledgerFile);
+        synchronized (ledger) {
+            if (logicalTrades.isLocked()) return; // preserve recovery boundary until reconciled
+            ledger.saveToFile(plugin, ledgerFile);
+        }
     }
 
     public void register(Commodity c) {
@@ -406,8 +411,40 @@ public final class MarketService {
        Trades
        ========================= */
 
+    /** Public cross-plugin API. One real bread unit is purchased and immediately consumed. */
+    public String buyLogicalMeal(UUID transactionId, UUID citizen, UUID treasury, String currency, double taxRate) {
+        if (prices == null || !org.bukkit.Bukkit.isPrimaryThread()) return "UNAVAILABLE";
+        Commodity bread = commodities.get("bread");
+        if (bread == null || bread.material() != Material.BREAD || treasury == null) return "UNAVAILABLE";
+        Quote q = quote(treasury, "bread", currency);
+        if (!Double.isFinite(q.buyUnit()) || q.buyUnit() <= 0) return "UNAVAILABLE";
+        long subtotal = safeCeilToLong(q.buyUnit());
+        long total;
+        try { total = Math.addExact(subtotal, salesTax(subtotal, clampTax(taxRate))); }
+        catch (ArithmeticException ex) { return "UNAVAILABLE"; }
+        return logicalTrades.meal(transactionId, citizen, treasury, currency, total);
+    }
+
+    /** Explicit sponsor-to-citizen transfer; no currency is minted. */
+    public String fundLogicalCitizen(UUID sponsor, UUID citizen, String currency, long amount) {
+        return logicalTrades.fund(sponsor, citizen, currency, amount);
+    }
+
+    public String logicalCitizenBalance(UUID citizen, String currency) {
+        return logicalTrades.balance(citizen, currency);
+    }
+
+    /** Called only after the civic record has been saved successfully. */
+    public boolean acknowledgeLogicalMeal(UUID transactionId) {
+        return logicalTrades.acknowledge(transactionId);
+    }
+
     public boolean buy(Player buyer, String commodityId, int qty, String currencyCode) {
         if (buyer == null) return false;
+        if (logicalTrades.isLocked()) {
+            buyer.sendMessage(text("Market paused for logical transaction reconciliation.", RED));
+            return false;
+        }
 
         if (mpc == null) {
             buyer.sendMessage(text("Economy unavailable (MPCBridge not found).", RED));
@@ -484,6 +521,10 @@ public final class MarketService {
 
     public boolean sell(Player seller, String commodityId, int qty, String currencyCode) {
         if (seller == null) return false;
+        if (logicalTrades.isLocked()) {
+            seller.sendMessage(text("Market paused for logical transaction reconciliation.", RED));
+            return false;
+        }
         if (mpc == null) {
             seller.sendMessage(text("Economy unavailable (MPCBridge not found).", RED));
             return false;

@@ -6,6 +6,7 @@ import org.bukkit.plugin.Plugin;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.*;
 import java.util.*;
 import java.util.Locale;
 
@@ -249,7 +250,17 @@ public final class MarketLedger {
     }
 
     public synchronized void saveToFile(Plugin plugin, File file) {
-        if (plugin == null || file == null) return;
+        try { saveChecked(file); }
+        catch (IOException ex) {
+            plugin.getLogger().severe("[MedievalMarkets] Failed saving market ledger: " + ex.getMessage());
+            return;
+        }
+        plugin.getLogger().info("[MedievalMarkets] Saved market ledger: " + file.getName());
+    }
+
+    /** Same ledger format, but callers performing logical trades must know if a save failed. */
+    public synchronized void saveChecked(File file) throws IOException {
+        if (file == null) throw new IOException("No ledger path");
 
         YamlConfiguration yml = new YamlConfiguration();
         yml.createSection("towns");
@@ -262,13 +273,17 @@ public final class MarketLedger {
             writeMap(yml, base + ".stock",  stock.get(townId), false);
         }
 
+        Path target = file.toPath().toAbsolutePath();
+        Files.createDirectories(target.getParent());
+        Path tmp = Files.createTempFile(target.getParent(), "ledger-", ".tmp");
         try {
-            File parent = file.getParentFile();
-            if (parent != null && !parent.exists()) parent.mkdirs();
-            yml.save(file);
-            plugin.getLogger().info("[MedievalMarkets] Saved market ledger: " + file.getName());
-        } catch (IOException ex) {
-            plugin.getLogger().severe("[MedievalMarkets] Failed saving market ledger: " + ex.getMessage());
+            yml.save(tmp.toFile());
+            try (var channel = java.nio.channels.FileChannel.open(tmp, StandardOpenOption.WRITE)) {
+                channel.force(true);
+            }
+            Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(tmp);
         }
     }
 
