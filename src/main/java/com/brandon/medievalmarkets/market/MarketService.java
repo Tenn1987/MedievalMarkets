@@ -506,6 +506,35 @@ public final class MarketService {
         return logicalTrades.salary(txn, treasury, citizen, currency, amount);
     }
 
+    private long[] wheatSaleQuote(UUID town,String currency,int quantity,double taxRate){
+        if(!logicalTrades.isReady()||logicalTrades.isLocked()||town==null||quantity<=0||quantity>64
+                ||currency==null||!commodities.containsKey("wheat"))return null;
+        Quote q=quote(town,"wheat",currency);
+        if(!Double.isFinite(q.sellUnit())||q.sellUnit()<=0)return null;
+        long gross=safeFloorToLong(q.sellUnit()*quantity);
+        if(gross<=0 && ledger.stock(town,"wheat")<1)gross=1;
+        long tax=salesTax(gross,clampTax(taxRate));
+        if(gross<=tax||gross>9_007_199_254_740_991L)return null;
+        return new long[]{gross,tax,gross-tax};
+    }
+
+    public String quoteLogicalWheatSale(UUID town,String currency,int quantity,double taxRate){
+        if(logicalTrades.isLocked())return "LOCKED";
+        long[] q=wheatSaleQuote(town,currency,quantity,taxRate);
+        return q==null?"NO_PAYABLE_QUOTE":"QUOTE:"+quantity+":"+q[0]+":"+q[1]+":"+q[2];
+    }
+
+    public String sellLogicalWheat(UUID txn,String burgId,UUID town,UUID citizen,String currency,int quantity,
+                                  double taxRate,long beforeWheat,long beforeSeeds,UUID priorSale){
+        if(logicalTrades.isLocked())return "LOCKED";
+        long[] q=wheatSaleQuote(town,currency,quantity,taxRate);
+        if(q==null)return "NO_PAYABLE_QUOTE";
+        return logicalTrades.sellWheat(txn,town,citizen,currency,
+                new LogicalTradeService.ProduceSale(burgId,quantity,q[0],q[1],beforeWheat,beforeSeeds,priorSale));
+    }
+
+    public boolean acknowledgeLogicalWheatSale(UUID txn){return logicalTrades.acknowledgeSale(txn);}
+
     public boolean acknowledgeLogicalSalary(UUID txn) { return logicalTrades.acknowledgeSalary(txn); }
 
     public String logicalCitizenBalance(UUID citizen, String currency) {

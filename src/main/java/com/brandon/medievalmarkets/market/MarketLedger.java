@@ -82,6 +82,10 @@ public final class MarketLedger {
         return stock.getOrDefault(townId, Map.of()).getOrDefault(norm(commodityId), 0);
     }
 
+    public synchronized boolean canAddStock(UUID townId,String commodityId,int quantity){
+        return quantity>0 && (long)stock(townId,commodityId)+quantity<=MAX_STOCK;
+    }
+
     public synchronized void addStock(UUID townId, String commodityId, int qty) {
         if (townId == null || commodityId == null || qty <= 0) return;
         stock.computeIfAbsent(townId, k -> new HashMap<>())
