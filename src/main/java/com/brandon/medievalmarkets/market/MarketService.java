@@ -427,7 +427,10 @@ public final class MarketService {
         return logicalTrades.meal(transactionId, citizen, treasury, currency, total);
     }
 
-    private record MealOffer(MealChoice choice, String failure) {}
+    private record StockedMeal(MealChoice choice, int stock) {}
+    private record MealOffer(MealChoice choice, String failure, java.util.List<StockedMeal> offers) {
+        MealOffer(MealChoice choice, String failure) { this(choice, failure, java.util.List.of()); }
+    }
 
     /** Select the least expensive edible stocked item, including the town's sales tax. */
     private MealOffer selectMeal(UUID treasury, String currency, double taxRate) {
@@ -438,6 +441,7 @@ public final class MarketService {
         if (!Double.isFinite(factor) || factor <= 0) return new MealOffer(null, "UNAVAILABLE");
         double spread = defendedSpread(treasury, currency, factor);
         MealChoice best = null;
+        java.util.List<StockedMeal> offers = new java.util.ArrayList<>();
         boolean hasFood = false;
         for (Commodity c : commodities.values()) {
             // Cake is food even though it is placed before eating. One item = one logical meal.
@@ -449,10 +453,25 @@ public final class MarketService {
             long subtotal = safeCeilToLong(q.buyUnit());
             try {
                 long total = Math.addExact(subtotal, salesTax(subtotal, clampTax(taxRate)));
-                best = MealChoice.cheaper(best, c.id(), total);
+                MealChoice candidate = MealChoice.cheaper(null, c.id(), total);
+                if (candidate != null) {
+                    offers.add(new StockedMeal(candidate, ledger.stock(treasury, c.id())));
+                    best = MealChoice.cheaper(best, c.id(), total);
+                }
             } catch (ArithmeticException ignored) { /* unrepresentable quote */ }
         }
-        return new MealOffer(best, best != null ? null : hasFood ? "UNAVAILABLE" : "OUT_OF_STOCK");
+        offers.sort(java.util.Comparator.comparingLong((StockedMeal o) -> o.choice().total())
+                .thenComparing(o -> o.choice().commodityId()));
+        return new MealOffer(best, best != null ? null : hasFood ? "UNAVAILABLE" : "OUT_OF_STOCK",
+                java.util.List.copyOf(offers));
+    }
+
+    /** Read-only sorted food offers using the same pricing rules as actual purchases. */
+    public java.util.List<String> listLogicalMealOffers(UUID treasury, String currency, double taxRate) {
+        MealOffer offer = selectMeal(treasury, currency, taxRate);
+        if (offer.choice() == null) return java.util.List.of(offer.failure());
+        return offer.offers().stream().map(o -> o.choice().commodityId() + " | stock " + o.stock()
+                + " | " + o.choice().total() + " " + currency).toList();
     }
 
     /** Read-only market quote for a later bank-funded meal. */
